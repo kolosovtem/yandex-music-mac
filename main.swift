@@ -122,6 +122,70 @@ let bridgeJS = #"""
 })();
 """#
 
+// MARK: - Блокировка рекламы
+// 1) правила WebKit не дают загружаться рекламным сетям; 2) CSS прячет рекламные блоки;
+// 3) скрипт прячет карточки с пометкой «Реклама» и ссылками рекламной сети.
+
+let adRulesJSON = #"""
+[
+ {"trigger":{"url-filter":"an\\.yandex\\.ru"},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"yabs\\.yandex\\."},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"yandex\\.ru/ads/"},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"yandex\\.ru/an/"},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"adfox\\.ru"},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"adfox\\.yandex"},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"awaps\\.yandex\\."},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"googlesyndication\\.com"},"action":{"type":"block"}},
+ {"trigger":{"url-filter":"doubleclick\\.net"},"action":{"type":"block"}}
+]
+"""#
+
+let adBlockJS = #"""
+(function(){
+  if (window.__ymAdBlock) return; window.__ymAdBlock = true;
+  var css = '[id^="yandex_rtb"],[id*="adfox" i],[class*="advert" i],[class*="AdBanner"],[class*="RtbBanner" i],' +
+            '[class*="Rtb_" i],[class*="DirectBanner" i],[data-test-id*="ADVERT"],[data-test-id*="RTB"],' +
+            '[data-test-id*="AD_BANNER"],[data-ym-ad="1"]{display:none!important}';
+  function addStyle(){
+    if (document.getElementById('ym-adblock-css')) return;
+    var s = document.createElement('style'); s.id = 'ym-adblock-css'; s.textContent = css;
+    (document.head || document.documentElement).appendChild(s);
+  }
+  function safe(el){
+    return !el.closest('[class*="PlayerBar"],[class*="playerBar"],[role="row"],[class*="TrackRow"],[class*="Track_"],nav,header');
+  }
+  function hideCard(el){
+    if (!el || !safe(el)) return;
+    var card = el, n = el.parentElement;
+    for (var i = 0; i < 10 && n && n !== document.body && n !== document.documentElement; i++) {
+      if (n.getBoundingClientRect().width > 480) break;
+      card = n; n = n.parentElement;
+    }
+    card.setAttribute('data-ym-ad', '1');
+  }
+  var LABEL = /^(реклама|ad|ads|advertisement|sponsored)$/i;
+  function scan(){
+    addStyle();
+    document.querySelectorAll('a[href*="yabs.yandex"],a[href*="an.yandex"],a[href*="adfox"]').forEach(hideCard);
+    var els = document.querySelectorAll('span,div,p,small,a,sup');
+    for (var i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (e.childElementCount === 0) {
+        var t = (e.textContent || '').trim();
+        if (t.length <= 14 && LABEL.test(t)) hideCard(e);
+      }
+    }
+  }
+  var pending = false;
+  function schedule(){
+    if (pending) return; pending = true;
+    setTimeout(function(){ pending = false; try { scan(); } catch(e) {} }, 700);
+  }
+  new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+  schedule();
+})();
+"""#
+
 // MARK: - Модель
 
 final class PlayerModel: ObservableObject {
@@ -270,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let defaults = UserDefaults.standard
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["showTitle": true, "mediaKeys": true, "hotkeys": true, "titleLength": 32])
+        defaults.register(defaults: ["showTitle": true, "mediaKeys": true, "hotkeys": true, "hideAds": true, "titleLength": 32])
         setupMainMenu()
         setupWeb()
         setupStatusItem()
@@ -322,7 +386,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.center()
         window.setFrameAutosaveName("YMMainWindow")
 
-        webView.load(URLRequest(url: kMusicURL))
+        applyAdBlock { [weak self] in self?.webView.load(URLRequest(url: kMusicURL)) }
+    }
+
+    func applyAdBlock(then done: (() -> Void)? = nil) {
+        let ucc = webView.configuration.userContentController
+        ucc.removeAllUserScripts()
+        ucc.removeAllContentRuleLists()
+        guard defaults.bool(forKey: "hideAds") else { done?(); return }
+        ucc.addUserScript(WKUserScript(source: adBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "ym-ads",
+                                                                encodedContentRuleList: adRulesJSON) { list, error in
+            DispatchQueue.main.async {
+                if let list { ucc.add(list) }
+                if let error { NSLog("YM adblock rules: \(error.localizedDescription)") }
+                done?()
+            }
+        }
+    }
+
+    @objc func toggleHideAds() {
+        defaults.set(!defaults.bool(forKey: "hideAds"), forKey: "hideAds")
+        applyAdBlock { [weak self] in self?.webView.reload() }
     }
 
     // Ссылки target=_blank открываем в этом же окне
@@ -503,6 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         m.addItem(.separator())
 
         let settings = NSMenu()
+        settings.addItem(check("Скрывать рекламу на сайте", #selector(toggleHideAds), defaults.bool(forKey: "hideAds")))
         settings.addItem(check("Название трека в строке меню", #selector(toggleShowTitle), defaults.bool(forKey: "showTitle")))
         settings.addItem(check("Медиаклавиши (F7 F8 F9)", #selector(toggleMediaKeys), defaults.bool(forKey: "mediaKeys")))
         settings.addItem(check("Горячие клавиши ⌃⌥", #selector(toggleHotkeys), defaults.bool(forKey: "hotkeys")))
