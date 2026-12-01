@@ -55,9 +55,11 @@ bash build.sh
 bash uninstall.sh
 ```
 
-## Спасибо
+## Поддержать автора
 
-Понравилось приложение? [Скажите спасибо в Telegram](https://t.me/dobroeagency).
+Если хочешь поддержать автора или сказать спасибо: [boosty.to/gambody](https://boosty.to/gambody)
+
+Или просто напиши пару слов в [Telegram](https://t.me/dobroeagency).
 
 ---
 
