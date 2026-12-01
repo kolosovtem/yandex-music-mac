@@ -14,7 +14,7 @@ if ! command -v swiftc >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "1/4 Компиляция…"
+echo "1/4 Компиляция..."
 rm -rf "$BUILD"; mkdir -p "$BUILD"
 FLAGS=(-O -parse-as-library -swift-version 5
        -framework AppKit -framework SwiftUI -framework WebKit
@@ -26,7 +26,7 @@ else
   cp "$BUILD/$BIN-arm64" "$BUILD/$BIN"
 fi
 
-echo "2/4 Сборка приложения…"
+echo "2/4 Сборка приложения..."
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/$BIN" "$APP/Contents/MacOS/$BIN"
 cp Info.plist "$APP/Contents/Info.plist"
@@ -38,17 +38,28 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
-echo "3/4 Подпись…"
+echo "3/4 Подпись..."
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 
-echo "4/4 Установка…"
+echo "4/4 Установка..."
 DEST="/Applications"
 [ -w "$DEST" ] || { DEST="$HOME/Applications"; mkdir -p "$DEST"; }
 pkill -x "$BIN" 2>/dev/null || true
+for i in $(seq 1 20); do pgrep -x "$BIN" >/dev/null || break; sleep 0.3; done
+pkill -9 -x "$BIN" 2>/dev/null || true
 rm -rf "$DEST/$APP_NAME.app"
 cp -R "$APP" "$DEST/"
 xattr -dr com.apple.quarantine "$DEST/$APP_NAME.app" 2>/dev/null || true
-open "$DEST/$APP_NAME.app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST/$APP_NAME.app" >/dev/null 2>&1 || true
+sleep 1
+STARTED=0
+for i in 1 2 3; do
+  if open "$DEST/$APP_NAME.app" 2>/dev/null; then STARTED=1; break; fi
+  sleep 2
+done
+if [ "$STARTED" = 0 ]; then
+  nohup "$DEST/$APP_NAME.app/Contents/MacOS/$BIN" >/dev/null 2>&1 &
+fi
 
 echo ""
 echo "Готово: $DEST/$APP_NAME.app"
