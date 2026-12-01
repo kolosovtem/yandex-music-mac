@@ -28,7 +28,7 @@ enum PlayerCommand: String { case toggle, next, prev, like }
 
 let bridgeJS = #"""
 (function(){
-  if (window.__ymState && window.__ymCmd) return;
+  if (window.__ymState && window.__ymCmd && window.__ymSeek) return;
   function norm(s){ return (s||'').replace(/\s+/g,' ').trim().toLowerCase(); }
   function bars(){
     var sel = ['[class*="PlayerBar"]','[class*="playerBar"]','[class*="player-controls"]',
@@ -58,6 +58,37 @@ let bridgeJS = #"""
     }
     return null;
   }
+  function media(){
+    var m = window.__ymMedia;
+    if (m && m.duration > 0 && isFinite(m.duration)) return m;
+    var els = document.querySelectorAll('audio,video');
+    for (var i = 0; i < els.length; i++) { if (els[i].duration > 0 && isFinite(els[i].duration)) return els[i]; }
+    return null;
+  }
+  function timeRange(){
+    var best = null, roots = bars();
+    for (var i = 0; i < roots.length; i++) {
+      var rs = roots[i].querySelectorAll('input[type="range"]');
+      for (var j = 0; j < rs.length; j++) {
+        var mx = parseFloat(rs[j].max) || 0;
+        if (mx > 1 && (!best || mx > (parseFloat(best.max) || 0))) best = rs[j];
+      }
+    }
+    return best;
+  }
+  window.__ymSeek = function(t){
+    try { var api = window.externalAPI; if (api && typeof api.setPosition === 'function') { api.setPosition(t); return 'api'; } } catch(e) {}
+    var m = media(); if (m) { m.currentTime = t; return 'media'; }
+    var r = timeRange();
+    if (r) {
+      var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(r, String(t));
+      r.dispatchEvent(new Event('input', { bubbles: true }));
+      r.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'range';
+    }
+    return 'none';
+  };
   function key(k, code){
     var o = { key: k, code: code, bubbles: true, cancelable: true };
     var t = document.body || document.documentElement;
@@ -79,7 +110,7 @@ let bridgeJS = #"""
     return 'none';
   };
   window.__ymState = function(){
-    var s = { title: '', artist: '', cover: '', playing: false, liked: false, likeKnown: false };
+    var s = { title: '', artist: '', cover: '', playing: false, liked: false, likeKnown: false, position: 0, duration: 0 };
     var ms = navigator.mediaSession;
     try {
       if (ms && ms.metadata) {
@@ -110,6 +141,12 @@ let bridgeJS = #"""
         if (api.isPlaying) s.playing = !!api.isPlaying();
       }
     } catch(e) {}
+    try {
+      var ap = window.externalAPI;
+      if (ap && ap.getProgress) { var pr = ap.getProgress(); if (pr && pr.duration > 0) { s.position = pr.position || 0; s.duration = pr.duration; } }
+    } catch(e) {}
+    if (!s.duration) { var md = media(); if (md) { s.position = md.currentTime; s.duration = md.duration; } }
+    if (!s.duration) { var tr = timeRange(); if (tr) { s.duration = parseFloat(tr.max) || 0; s.position = parseFloat(tr.value) || 0; } }
     if (!s.likeKnown) {
       var lb = find('like', true);
       if (lb) {
@@ -119,6 +156,14 @@ let bridgeJS = #"""
     }
     return s;
   };
+})();
+"""#
+
+// Запоминаем аудио-элемент плеера, даже если он не добавлен на страницу (для перемотки)
+let mediaHookJS = #"""
+(function(){
+  var p = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function(){ try { window.__ymMedia = this; } catch(e) {} return p.apply(this, arguments); };
 })();
 """#
 
@@ -196,6 +241,8 @@ final class PlayerModel: ObservableObject {
     @Published var isPlaying = false
     @Published var liked = false
     @Published var likeKnown = false
+    @Published var position: Double = 0
+    @Published var duration: Double = 0
     var hasTrack: Bool { !title.isEmpty }
 }
 
@@ -239,12 +286,50 @@ final class HotKeys {
     }
 }
 
+// MARK: - Строка перемотки
+
+struct SeekBar: View {
+    @ObservedObject var model: PlayerModel
+    let seek: (Double) -> Void
+    @State private var dragValue: Double? = nil
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Slider(value: Binding(get: { min(dragValue ?? model.position, max(model.duration, 1)) },
+                                  set: { dragValue = $0 }),
+                   in: 0...max(model.duration, 1),
+                   onEditingChanged: { editing in
+                       if !editing, let v = dragValue {
+                           seek(v)
+                           model.position = v
+                           dragValue = nil
+                       }
+                   })
+                .controlSize(.small)
+            HStack {
+                Text(fmt(dragValue ?? model.position))
+                Spacer()
+                Text(fmt(model.duration))
+            }
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundColor(.secondary)
+        }
+    }
+
+    func fmt(_ t: Double) -> String {
+        guard t.isFinite, t >= 0 else { return "0:00" }
+        let s = Int(t)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
 // MARK: - Мини-плеер (поповер)
 
 struct PopoverView: View {
     @ObservedObject var model: PlayerModel
     let action: (PlayerCommand) -> Void
     let openPlayer: () -> Void
+    let seek: (Double) -> Void
 
     var body: some View {
         VStack(spacing: 12) {
@@ -279,16 +364,14 @@ struct PopoverView: View {
                 iconButton("forward.fill", size: 18) { action(.next) }
                 iconButton(model.liked ? "heart.fill" : "heart", size: 17,
                            tint: model.liked ? .red : .primary) { action(.like) }
+                iconButton("macwindow", size: 16, openPlayer)
+                    .help("Открыть Яндекс Музыку")
             }
             .frame(maxWidth: .infinity)
 
-            Button(action: openPlayer) {
-                Label("Открыть Яндекс Музыку", systemImage: "macwindow").frame(maxWidth: .infinity)
+            if model.duration > 0 {
+                SeekBar(model: model, seek: seek)
             }
-            .controlSize(.large)
-
-            Text("⌃⌥Пробел - пауза, ⌃⌥→ / ⌃⌥← - трек, ⌃⌥L - нравится")
-                .font(.system(size: 10)).foregroundColor(.secondary)
 
             Divider()
 
@@ -320,7 +403,7 @@ struct PopoverView: View {
 
 // MARK: - Приложение
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, NSPopoverDelegate {
     let model = PlayerModel()
     var statusItem: NSStatusItem!
     let popover = NSPopover()
@@ -342,7 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if defaults.bool(forKey: "mediaKeys") { setupRemote() }
         if defaults.bool(forKey: "hotkeys") { setupHotkeys() }
 
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.poll() }
+        setPollInterval(1.5)
 
         if !defaults.bool(forKey: "launchedBefore") {
             defaults.set(true, forKey: "launchedBefore")
@@ -393,6 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let ucc = webView.configuration.userContentController
         ucc.removeAllUserScripts()
         ucc.removeAllContentRuleLists()
+        ucc.addUserScript(WKUserScript(source: mediaHookJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         guard defaults.bool(forKey: "hideAds") else { done?(); return }
         ucc.addUserScript(WKUserScript(source: adBlockJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "ym-ads",
@@ -451,6 +535,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     // MARK: Опрос состояния и команды
 
+    func setPollInterval(_ seconds: TimeInterval) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] _ in self?.poll() }
+    }
+
+    func popoverDidClose(_ notification: Notification) { setPollInterval(1.5) }
+
+    func seekTo(_ seconds: Double) {
+        webView.evaluateJavaScript(bridgeJS + "\n;window.__ymSeek(\(seconds))") { [weak self] _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.poll() }
+        }
+    }
+
     func poll() {
         webView.evaluateJavaScript(bridgeJS + "\n;window.__ymState()") { [weak self] result, _ in
             guard let self, let d = result as? [String: Any] else { return }
@@ -465,6 +562,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let liked = (d["liked"] as? Bool) ?? false
         let likeKnown = (d["likeKnown"] as? Bool) ?? false
         let cover = URL(string: (d["cover"] as? String) ?? "")
+        let position = (d["position"] as? Double) ?? 0
+        let duration = (d["duration"] as? Double) ?? 0
+        if abs(model.position - position) > 0.2 { model.position = position }
+        if abs(model.duration - duration) > 0.5 { model.duration = duration; updateNowPlaying() }
 
         var changed = false
         if model.title != title { model.title = title; changed = true }
@@ -551,11 +652,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func setupPopover() {
         let view = PopoverView(model: model,
                                action: { [weak self] cmd in self?.send(cmd) },
-                               openPlayer: { [weak self] in self?.popover.performClose(nil); self?.showWindow() })
+                               openPlayer: { [weak self] in self?.popover.performClose(nil); self?.showWindow() },
+                               seek: { [weak self] t in self?.seekTo(t) })
         let host = NSHostingController(rootView: view)
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         popover.behavior = .transient
+        popover.delegate = self
         popover.animates = true
     }
 
@@ -565,6 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             popover.performClose(nil)
         } else {
             poll()
+            setPollInterval(0.5)
             popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
@@ -730,6 +834,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             MPMediaItemPropertyArtist: model.artist,
             MPNowPlayingInfoPropertyPlaybackRate: model.isPlaying ? 1.0 : 0.0
         ]
+        if model.duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = model.duration
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = model.position
+        }
         if let img = model.cover {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
         }
