@@ -28,35 +28,36 @@ enum PlayerCommand: String { case toggle, next, prev, like }
 
 let bridgeJS = #"""
 (function(){
-  if (window.__ymState && window.__ymCmd && window.__ymSeek) return;
-  function norm(s){ return (s||'').replace(/\s+/g,' ').trim().toLowerCase(); }
-  function bars(){
-    var sel = ['[class*="PlayerBar"]','[class*="playerBar"]','[class*="player-controls"]',
-               '[data-test-id*="PLAYERBAR"]','[data-test-id*="PLAYER_BAR"]','footer'];
-    var out = [];
-    sel.forEach(function(s){ try { document.querySelectorAll(s).forEach(function(e){ out.push(e); }); } catch(e){} });
-    return out;
+  if (window.__ymV === 3) return; window.__ymV = 3;
+  function root(){
+    return document.querySelector('[data-test-id="PLAYERBAR_DESKTOP"]') ||
+           document.querySelector('[data-test-id*="PLAYERBAR"]') ||
+           document.querySelector('[class*="PlayerBar"]') || null;
   }
-  var RULES = {
-    toggle: { label: /^(пауза|воспроизведение|воспроизвести|играть|слушать|продолжить|pause|play|resume)$/, test: /(^|_)(PLAY|PAUSE)(_|$)/ },
-    pause:  { label: /^(пауза|pause)$/, test: /(^|_)PAUSE(_|$)/ },
-    next:   { label: /(следующ|next)/, test: /(^|_)NEXT(_|$)/ },
-    prev:   { label: /(предыдущ|previous|prev)/, test: /(^|_)(PREV|PREVIOUS)(_|$)/ },
-    like:   { label: /(нравится|like)/, test: /(^|_)LIKE(_|$)/, not: /(не нравится|dislike)/ }
-  };
-  function match(el, r){
-    var l = norm(el.getAttribute('aria-label') || el.getAttribute('title'));
-    var t = (el.getAttribute('data-test-id') || '').toUpperCase();
-    if (r.not && (r.not.test(l) || /DISLIKE/.test(t))) return false;
-    return (l && r.label.test(l)) || (t && r.test.test(t));
-  }
-  function find(name, barOnly){
-    var r = RULES[name]; var roots = bars(); if (!barOnly) roots.push(document);
-    for (var i = 0; i < roots.length; i++) {
-      var els = roots[i].querySelectorAll('button,[role="button"]');
-      for (var j = 0; j < els.length; j++) { if (match(els[j], r)) return els[j]; }
-    }
+  function q(id){ var r = root(); return r ? r.querySelector('[data-test-id="' + id + '"]') : null; }
+  function qa(id){ var r = root(); return r ? Array.prototype.slice.call(r.querySelectorAll('[data-test-id="' + id + '"]')) : []; }
+  function norm(s){ return (s || '').replace(/\s+/g, ' ').trim(); }
+  function byLabel(rx){
+    var r = root(); if (!r) return null;
+    var els = r.querySelectorAll('button[aria-label]');
+    for (var i = 0; i < els.length; i++) { if (rx.test(norm(els[i].getAttribute('aria-label')).toLowerCase())) return els[i]; }
     return null;
+  }
+  function toggleBtn(){
+    return q('PAUSE_BUTTON') || q('PLAY_BUTTON') ||
+           byLabel(/^(пауза|воспроизведение|играть|слушать|продолжить|pause|play|playback|resume)$/);
+  }
+  function isPlaying(){
+    if (q('PAUSE_BUTTON')) return true;
+    if (q('PLAY_BUTTON')) {
+      var l = norm(q('PLAY_BUTTON').getAttribute('aria-label')).toLowerCase();
+      if (/^(пауза|pause)$/.test(l)) return true;
+      if (l) return false;
+    }
+    if (byLabel(/^(пауза|pause)$/)) return true;
+    var ms = navigator.mediaSession;
+    if (ms && ms.playbackState === 'playing') return true;
+    var m = media(); return !!(m && !m.paused);
   }
   function media(){
     var m = window.__ymMedia;
@@ -65,30 +66,16 @@ let bridgeJS = #"""
     for (var i = 0; i < els.length; i++) { if (els[i].duration > 0 && isFinite(els[i].duration)) return els[i]; }
     return null;
   }
-  function timeRange(){
-    var best = null, roots = bars();
-    for (var i = 0; i < roots.length; i++) {
-      var rs = roots[i].querySelectorAll('input[type="range"]');
-      for (var j = 0; j < rs.length; j++) {
-        var mx = parseFloat(rs[j].max) || 0;
-        if (mx > 1 && (!best || mx > (parseFloat(best.max) || 0))) best = rs[j];
-      }
-    }
-    return best;
+  function slider(){
+    var s = q('TIMECODE_SLIDER');
+    if (s && s.tagName !== 'INPUT') s = s.querySelector('input[type="range"]');
+    return s;
   }
-  window.__ymSeek = function(t){
-    try { var api = window.externalAPI; if (api && typeof api.setPosition === 'function') { api.setPosition(t); return 'api'; } } catch(e) {}
-    var m = media(); if (m) { m.currentTime = t; return 'media'; }
-    var r = timeRange();
-    if (r) {
-      var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(r, String(t));
-      r.dispatchEvent(new Event('input', { bubbles: true }));
-      r.dispatchEvent(new Event('change', { bubbles: true }));
-      return 'range';
-    }
-    return 'none';
-  };
+  function parseTime(t){
+    var p = norm(t).split(':').map(Number); var v = 0;
+    for (var i = 0; i < p.length; i++) { if (isNaN(p[i])) return 0; v = v * 60 + p[i]; }
+    return v;
+  }
   function key(k, code){
     var o = { key: k, code: code, bubbles: true, cancelable: true };
     var t = document.body || document.documentElement;
@@ -96,64 +83,52 @@ let bridgeJS = #"""
     t.dispatchEvent(new KeyboardEvent('keyup', o));
   }
   window.__ymCmd = function(c){
-    try {
-      var api = window.externalAPI;
-      var m = { toggle: 'togglePause', next: 'next', prev: 'prev', like: 'toggleLike' }[c];
-      if (api && m && typeof api[m] === 'function') { api[m](); return 'api'; }
-    } catch(e) {}
-    var b = find(c, c === 'toggle' || c === 'like');
+    var b = null;
+    if (c === 'toggle') b = toggleBtn();
+    else if (c === 'next') b = q('NEXT_TRACK_BUTTON') || byLabel(/(следующ|next)/);
+    else if (c === 'prev') b = q('PREVIOUS_TRACK_BUTTON') || byLabel(/(предыдущ|previous|prev)/);
+    else if (c === 'like') b = q('LIKE_BUTTON') || byLabel(/^(нравится|мне нравится|like)$/);
     if (b) { b.click(); return 'button'; }
     if (c === 'toggle') { key(' ', 'Space'); return 'key'; }
-    if (c === 'next') { key('l', 'KeyL'); return 'key'; }
-    if (c === 'prev') { key('k', 'KeyK'); return 'key'; }
-    if (c === 'like') { key('f', 'KeyF'); return 'key'; }
+    return 'none';
+  };
+  window.__ymSeek = function(t){
+    var s = slider();
+    if (s) {
+      var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(s, String(Math.round(t)));
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+      s.dispatchEvent(new Event('change', { bubbles: true }));
+      return 'slider';
+    }
+    var m = media(); if (m) { m.currentTime = t; return 'media'; }
     return 'none';
   };
   window.__ymState = function(){
-    var s = { title: '', artist: '', cover: '', playing: false, liked: false, likeKnown: false, position: 0, duration: 0 };
+    var s = { title: '', artist: '', cover: '', playing: false, liked: false, likeKnown: false, position: 0, duration: 0, bar: !!root() };
+    var t = q('TRACK_TITLE'); if (t) s.title = norm(t.innerText);
+    var a = qa('SEPARATED_ARTIST_TITLE').map(function(e){ return norm(e.innerText); }).filter(Boolean);
+    if (a.length) s.artist = a.join(', ');
+    var img = q('ENTITY_COVER_IMAGE');
+    if (img && img.tagName !== 'IMG') img = img.querySelector('img');
+    if (img) s.cover = (img.currentSrc || img.src || '').replace(/\/\d+x\d*$/, '/400x400');
     var ms = navigator.mediaSession;
     try {
-      if (ms && ms.metadata) {
-        s.title = ms.metadata.title || '';
-        s.artist = ms.metadata.artist || '';
-        var a = ms.metadata.artwork || [];
-        if (a.length) s.cover = a[a.length - 1].src || '';
+      if (!s.title && ms && ms.metadata) {
+        s.title = ms.metadata.title || ''; s.artist = s.artist || ms.metadata.artist || '';
+        var aw = ms.metadata.artwork || []; if (!s.cover && aw.length) s.cover = aw[aw.length - 1].src || '';
       }
     } catch(e) {}
-    var media = false;
-    try { document.querySelectorAll('audio,video').forEach(function(m){ if (!m.paused) media = true; }); } catch(e) {}
-    var ps = ms ? ms.playbackState : 'none';
-    if (ps === 'playing') s.playing = true;
-    else if (ps === 'paused') s.playing = false;
-    else s.playing = media || !!find('pause', true);
-    try {
-      var api = window.externalAPI;
-      if (api) {
-        if (!s.title && api.getCurrentTrack) {
-          var t = api.getCurrentTrack();
-          if (t) {
-            s.title = t.title || '';
-            s.artist = (t.artists || []).map(function(x){ return x.title; }).join(', ');
-            if (t.cover) s.cover = 'https://' + String(t.cover).replace('%%', '400x400');
-            s.liked = !!t.liked; s.likeKnown = true;
-          }
-        }
-        if (api.isPlaying) s.playing = !!api.isPlaying();
-      }
-    } catch(e) {}
-    try {
-      var ap = window.externalAPI;
-      if (ap && ap.getProgress) { var pr = ap.getProgress(); if (pr && pr.duration > 0) { s.position = pr.position || 0; s.duration = pr.duration; } }
-    } catch(e) {}
-    if (!s.duration) { var md = media(); if (md) { s.position = md.currentTime; s.duration = md.duration; } }
-    if (!s.duration) { var tr = timeRange(); if (tr) { s.duration = parseFloat(tr.max) || 0; s.position = parseFloat(tr.value) || 0; } }
-    if (!s.likeKnown) {
-      var lb = find('like', true);
-      if (lb) {
-        var p = lb.getAttribute('aria-pressed');
-        if (p !== null) { s.liked = (p === 'true'); s.likeKnown = true; }
-      }
+    s.playing = isPlaying();
+    var sl = slider();
+    if (sl) { s.duration = parseFloat(sl.max) || 0; s.position = parseFloat(sl.value) || 0; }
+    if (!s.duration) {
+      var st = q('TIMECODE_TIME_START'), en = q('TIMECODE_TIME_END');
+      if (st && en) { s.position = parseTime(st.innerText); s.duration = parseTime(en.innerText); }
     }
+    if (!s.duration) { var md = media(); if (md) { s.position = md.currentTime; s.duration = md.duration; } }
+    var lb = q('LIKE_BUTTON');
+    if (lb) { var p = lb.getAttribute('aria-pressed'); if (p !== null) { s.liked = (p === 'true'); s.likeKnown = true; } }
     return s;
   };
 })();
