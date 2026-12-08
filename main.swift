@@ -28,7 +28,7 @@ enum PlayerCommand: String { case toggle, pause, next, prev, like }
 
 let bridgeJS = #"""
 (function(){
-  if (window.__ymV === 4) return; window.__ymV = 4;
+  if (window.__ymV === 5) return; window.__ymV = 5;
   function root(){
     return document.querySelector('[data-test-id="PLAYERBAR_DESKTOP"]') ||
            document.querySelector('[data-test-id*="PLAYERBAR"]') ||
@@ -41,6 +41,17 @@ let bridgeJS = #"""
     var r = root(); if (!r) return null;
     var els = r.querySelectorAll('button[aria-label]');
     for (var i = 0; i < els.length; i++) { if (rx.test(norm(els[i].getAttribute('aria-label')).toLowerCase())) return els[i]; }
+    return null;
+  }
+  function likeBtn(){
+    var b = q('LIKE_BUTTON'); if (b) return b;
+    var r = root(); if (!r) return null;
+    var els = r.querySelectorAll('button[aria-label],[role="button"][aria-label]');
+    for (var i = 0; i < els.length; i++) {
+      var l = norm(els[i].getAttribute('aria-label')).toLowerCase();
+      if (/(don.?t|dislike|не нрав|не рекоменд|не интерес)/.test(l)) continue;
+      if (/(^|\s)like($|\s)|нравится/.test(l)) return els[i];
+    }
     return null;
   }
   function toggleBtn(){
@@ -69,7 +80,14 @@ let bridgeJS = #"""
   function slider(){
     var s = q('TIMECODE_SLIDER');
     if (s && s.tagName !== 'INPUT') s = s.querySelector('input[type="range"]');
-    return s;
+    if (s) return s;
+    var r = root(); if (!r) return null;
+    var best = null, rs = r.querySelectorAll('input[type="range"]');
+    for (var i = 0; i < rs.length; i++) {
+      var mx = parseFloat(rs[i].max) || 0;
+      if (mx > 1 && (!best || mx > (parseFloat(best.max) || 0))) best = rs[i];
+    }
+    return best;
   }
   function parseTime(t){
     var p = norm(t).split(':').map(Number); var v = 0;
@@ -88,7 +106,7 @@ let bridgeJS = #"""
     else if (c === 'toggle') b = toggleBtn();
     else if (c === 'next') b = q('NEXT_TRACK_BUTTON') || byLabel(/(следующ|next)/);
     else if (c === 'prev') b = q('PREVIOUS_TRACK_BUTTON') || byLabel(/(предыдущ|previous|prev)/);
-    else if (c === 'like') b = q('LIKE_BUTTON') || byLabel(/^(нравится|мне нравится|like)$/);
+    else if (c === 'like') b = likeBtn();
     if (b) { b.click(); return 'button'; }
     if (c === 'toggle') { key(' ', 'Space'); return 'key'; }
     return 'none';
@@ -107,11 +125,16 @@ let bridgeJS = #"""
   };
   window.__ymState = function(){
     var s = { title: '', artist: '', cover: '', playing: false, liked: false, likeKnown: false, position: 0, duration: 0, bar: !!root() };
-    var t = q('TRACK_TITLE'); if (t) s.title = norm(t.innerText);
-    var a = qa('SEPARATED_ARTIST_TITLE').map(function(e){ return norm(e.innerText); }).filter(Boolean);
-    if (a.length) s.artist = a.join(', ');
+    var rt = root();
+    var t = q('TRACK_TITLE') || (rt ? rt.querySelector('a[href*="/track/"]') : null);
+    if (t) s.title = norm(t.innerText);
+    var ae = qa('SEPARATED_ARTIST_TITLE');
+    if (!ae.length && rt) ae = Array.prototype.slice.call(rt.querySelectorAll('a[href*="/artist/"]'));
+    var a = ae.map(function(e){ return norm(e.innerText); }).filter(Boolean);
+    if (a.length) s.artist = a.filter(function(x, i){ return a.indexOf(x) === i; }).join(', ');
     var img = q('ENTITY_COVER_IMAGE');
     if (img && img.tagName !== 'IMG') img = img.querySelector('img');
+    if (!img && rt) img = rt.querySelector('img');
     if (img) s.cover = (img.currentSrc || img.src || '').replace(/\/\d+x\d*$/, '/400x400');
     var ms = navigator.mediaSession;
     try {
@@ -128,7 +151,7 @@ let bridgeJS = #"""
       if (st && en) { s.position = parseTime(st.innerText); s.duration = parseTime(en.innerText); }
     }
     if (!s.duration) { var md = media(); if (md) { s.position = md.currentTime; s.duration = md.duration; } }
-    var lb = q('LIKE_BUTTON');
+    var lb = likeBtn();
     if (lb) { var p = lb.getAttribute('aria-pressed'); if (p !== null) { s.liked = (p === 'true'); s.likeKnown = true; } }
     return s;
   };
