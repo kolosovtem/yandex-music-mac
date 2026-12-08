@@ -20,7 +20,7 @@ let kThanksURL = URL(string: "https://t.me/dobroeagency")!
 let kDevURL    = URL(string: "https://produmano.kg/")!
 let kRepoURL   = URL(string: "https://github.com/kolosovtem/yandex-music-mac")!
 
-enum PlayerCommand: String { case toggle, next, prev, like }
+enum PlayerCommand: String { case toggle, pause, next, prev, like }
 
 // MARK: - JS-мост к веб-плееру
 // Порядок: window.externalAPI (если есть) -> кнопки плеера по aria-label / data-test-id -> клавиатура.
@@ -28,7 +28,7 @@ enum PlayerCommand: String { case toggle, next, prev, like }
 
 let bridgeJS = #"""
 (function(){
-  if (window.__ymV === 3) return; window.__ymV = 3;
+  if (window.__ymV === 4) return; window.__ymV = 4;
   function root(){
     return document.querySelector('[data-test-id="PLAYERBAR_DESKTOP"]') ||
            document.querySelector('[data-test-id*="PLAYERBAR"]') ||
@@ -84,7 +84,8 @@ let bridgeJS = #"""
   }
   window.__ymCmd = function(c){
     var b = null;
-    if (c === 'toggle') b = toggleBtn();
+    if (c === 'pause') { if (!isPlaying()) return 'already'; b = toggleBtn(); }
+    else if (c === 'toggle') b = toggleBtn();
     else if (c === 'next') b = q('NEXT_TRACK_BUTTON') || byLabel(/(следующ|next)/);
     else if (c === 'prev') b = q('PREVIOUS_TRACK_BUTTON') || byLabel(/(предыдущ|previous|prev)/);
     else if (c === 'like') b = q('LIKE_BUTTON') || byLabel(/^(нравится|мне нравится|like)$/);
@@ -376,6 +377,300 @@ struct PopoverView: View {
     }
 }
 
+// MARK: - Шторка в вырезе экрана (как Dynamic Island)
+
+final class NotchState: ObservableObject {
+    @Published var expanded = false
+    var notchSize = CGSize(width: 190, height: 32)
+    var expandedSize = CGSize(width: 420, height: 160)
+}
+
+struct NotchShape: Shape {
+    var bottomRadius: CGFloat
+    var topRadius: CGFloat = 8
+    var animatableData: CGFloat {
+        get { bottomRadius }
+        set { bottomRadius = newValue }
+    }
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let t = topRadius
+        let b = min(bottomRadius, r.height / 2, (r.width - 2 * t) / 2)
+        p.move(to: CGPoint(x: r.minX, y: r.minY))
+        p.addQuadCurve(to: CGPoint(x: r.minX + t, y: r.minY + t), control: CGPoint(x: r.minX + t, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + t, y: r.maxY - b))
+        p.addQuadCurve(to: CGPoint(x: r.minX + t + b, y: r.maxY), control: CGPoint(x: r.minX + t, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - t - b, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.maxX - t, y: r.maxY - b), control: CGPoint(x: r.maxX - t, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - t, y: r.minY + t))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY), control: CGPoint(x: r.maxX - t, y: r.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+struct NotchProgress: View {
+    let position: Double
+    let duration: Double
+    let seek: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { g in
+            let f = duration > 0 ? min(max(position / duration, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.22)).frame(height: 4)
+                Capsule().fill(Color.white).frame(width: g.size.width * CGFloat(f), height: 4)
+            }
+            .frame(width: g.size.width, height: g.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onEnded { v in
+                guard duration > 0, g.size.width > 0 else { return }
+                let k = min(max(v.location.x / g.size.width, 0), 1)
+                seek(Double(k) * duration)
+            })
+        }
+        .frame(height: 12)
+    }
+}
+
+struct NotchView: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject var state: NotchState
+    let action: (PlayerCommand) -> Void
+    let seek: (Double) -> Void
+    let hover: (Bool) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                NotchShape(bottomRadius: state.expanded ? 24 : 10)
+                    .fill(Color.black)
+                if state.expanded {
+                    content
+                        .padding(.top, state.notchSize.height + 8)
+                        .padding(.horizontal, 26)
+                        .padding(.bottom, 14)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: state.expanded ? state.expandedSize.width : state.notchSize.width,
+                   height: state.expanded ? state.expandedSize.height : state.notchSize.height)
+            .onHover { hover($0) }
+            Spacer(minLength: 0)
+        }
+        .frame(width: state.expandedSize.width, height: state.expandedSize.height, alignment: .top)
+        .animation(.spring(response: 0.38, dampingFraction: 0.82), value: state.expanded)
+    }
+
+    var content: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.12))
+                    if let img = model.cover {
+                        Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        Image(systemName: "music.note").font(.system(size: 18)).foregroundColor(Color.white.opacity(0.6))
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.hasTrack ? model.title : "Ничего не играет")
+                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                    Text(model.hasTrack ? model.artist : "Включите музыку в окне плеера")
+                        .font(.system(size: 11)).foregroundColor(Color.white.opacity(0.6)).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button { action(.like) } label: {
+                    Image(systemName: model.liked ? "heart.fill" : "heart")
+                        .font(.system(size: 15))
+                        .foregroundColor(model.liked ? Color.red : Color.white.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 10) {
+                Text(fmt(model.position))
+                NotchProgress(position: model.position, duration: model.duration, seek: seek)
+                Text("-" + fmt(max(model.duration - model.position, 0)))
+            }
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundColor(Color.white.opacity(0.6))
+
+            HStack(spacing: 36) {
+                notchButton("backward.fill", 16) { action(.prev) }
+                notchButton(model.isPlaying ? "pause.fill" : "play.fill", 22) { action(.toggle) }
+                notchButton("forward.fill", 16) { action(.next) }
+            }
+        }
+    }
+
+    func notchButton(_ name: String, _ size: CGFloat, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) {
+            Image(systemName: name).font(.system(size: size)).foregroundColor(.white)
+                .frame(width: 30, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    func fmt(_ t: Double) -> String {
+        guard t.isFinite, t >= 0 else { return "0:00" }
+        let s = Int(t)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+final class NotchPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class HoverTracker: NSResponder {
+    var onChange: ((Bool) -> Void)?
+    override func mouseEntered(with event: NSEvent) { onChange?(true) }
+    override func mouseExited(with event: NSEvent) { onChange?(false) }
+}
+
+final class NotchController {
+    let state = NotchState()
+    weak var app: AppDelegate?
+    var panel: NotchPanel?
+    var hoverIcon = false
+    var hoverNotch = false
+    var hoverPanel = false
+    var closeWork: DispatchWorkItem?
+    var monitors: [Any] = []
+    var notchRect = NSRect.zero
+
+    init(app: AppDelegate) {
+        self.app = app
+        layout()
+    }
+
+    func screen() -> NSScreen? {
+        if let s = NSScreen.screens.first(where: { s in
+            if #available(macOS 12.0, *) { return s.auxiliaryTopLeftArea != nil }
+            return false
+        }) { return s }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    func layout() {
+        guard let scr = screen() else { return }
+        var nw: CGFloat = 190
+        var nh: CGFloat = NSStatusBar.system.thickness
+        if #available(macOS 12.0, *), let l = scr.auxiliaryTopLeftArea, let r = scr.auxiliaryTopRightArea {
+            nw = max(r.minX - l.maxX, 120)
+            nh = max(scr.safeAreaInsets.top, nh)
+        }
+        state.notchSize = CGSize(width: nw + 16, height: nh)
+        state.expandedSize = CGSize(width: max(nw + 200, 420), height: nh + 132)
+        let f = scr.frame
+        panel?.setFrame(NSRect(x: f.midX - state.expandedSize.width / 2,
+                               y: f.maxY - state.expandedSize.height,
+                               width: state.expandedSize.width,
+                               height: state.expandedSize.height), display: true)
+        notchRect = NSRect(x: f.midX - nw / 2, y: f.maxY - nh, width: nw, height: nh)
+    }
+
+    func makePanel() {
+        guard let app else { return }
+        let p = NotchPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                           backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 8)
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        p.isMovable = false
+        p.hidesOnDeactivate = false
+        let view = NotchView(model: app.model, state: state,
+                             action: { [weak app] c in app?.send(c) },
+                             seek: { [weak app] t in app?.seekTo(t) },
+                             hover: { [weak self] inside in self?.panelHover(inside) })
+        p.contentView = FirstMouseHostingView(rootView: view)
+        panel = p
+        layout()
+    }
+
+    func startMonitors() {
+        stopMonitors()
+        let handler: (NSEvent) -> Void = { [weak self] _ in self?.checkNotchHover() }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: handler) { monitors.append(g) }
+        if let l = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved, handler: { e in handler(e); return e }) { monitors.append(l) }
+    }
+
+    func stopMonitors() {
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
+    }
+
+    func checkNotchHover() {
+        let inside = notchRect.insetBy(dx: -4, dy: -2).contains(NSEvent.mouseLocation)
+        guard inside != hoverNotch else { return }
+        hoverNotch = inside
+        inside ? open() : scheduleClose(delay: 0.5)
+    }
+
+    func iconHover(_ inside: Bool) {
+        hoverIcon = inside
+        inside ? open() : scheduleClose(delay: 1.0)
+    }
+
+    func panelHover(_ inside: Bool) {
+        hoverPanel = inside
+        inside ? cancelClose() : scheduleClose(delay: 0.35)
+    }
+
+    func open() {
+        guard let app, app.defaults.bool(forKey: "notch") else { return }
+        if app.popover.isShown { return }
+        cancelClose()
+        if panel == nil { makePanel() }
+        layout()
+        guard let p = panel, !state.expanded else { return }
+        p.orderFrontRegardless()
+        DispatchQueue.main.async { [weak self] in
+            self?.state.expanded = true
+            self?.app?.notchOpened()
+        }
+    }
+
+    func scheduleClose(delay: Double) {
+        cancelClose()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, !self.hoverIcon, !self.hoverNotch, !self.hoverPanel else { return }
+            self.close()
+        }
+        closeWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    func cancelClose() {
+        closeWork?.cancel()
+        closeWork = nil
+    }
+
+    func close() {
+        cancelClose()
+        hoverPanel = false
+        guard state.expanded else { return }
+        state.expanded = false
+        app?.notchClosed()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, !self.state.expanded else { return }
+            self.panel?.orderOut(nil)
+        }
+    }
+}
+
 // MARK: - Приложение
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, NSPopoverDelegate {
@@ -388,15 +683,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var remoteOn = false
     var lastCommand: (PlayerCommand, Date)?
     var loadingCover: URL?
+    var notch: NotchController!
+    let hoverTracker = HoverTracker()
 
     let defaults = UserDefaults.standard
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["showTitle": true, "mediaKeys": true, "hotkeys": true, "hideAds": true, "titleLength": 32])
+        defaults.register(defaults: ["showTitle": true, "mediaKeys": true, "hotkeys": true, "hideAds": true,
+                                    "notch": true, "pauseOnSleep": true, "titleLength": 32])
         setupMainMenu()
         setupWeb()
         setupStatusItem()
         setupPopover()
+        setupNotch()
+        setupSleepWatch()
         if defaults.bool(forKey: "mediaKeys") { setupRemote() }
         if defaults.bool(forKey: "hotkeys") { setupHotkeys() }
 
@@ -515,7 +815,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] _ in self?.poll() }
     }
 
-    func popoverDidClose(_ notification: Notification) { setPollInterval(1.5) }
+    func popoverDidClose(_ notification: Notification) {
+        if notch?.state.expanded != true { setPollInterval(1.5) }
+    }
+
+    // MARK: Шторка
+
+    func setupNotch() {
+        notch = NotchController(app: self)
+        hoverTracker.onChange = { [weak self] inside in self?.notch.iconHover(inside) }
+        if let b = statusItem.button {
+            b.addTrackingArea(NSTrackingArea(rect: .zero,
+                                             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                             owner: hoverTracker, userInfo: nil))
+        }
+        if defaults.bool(forKey: "notch") { notch.startMonitors() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.notch.layout() }
+    }
+
+    func notchOpened() {
+        poll()
+        setPollInterval(0.5)
+    }
+
+    func notchClosed() {
+        if !popover.isShown { setPollInterval(1.5) }
+    }
+
+    @objc func toggleNotch() {
+        let on = !defaults.bool(forKey: "notch")
+        defaults.set(on, forKey: "notch")
+        if on { notch.startMonitors() } else { notch.stopMonitors(); notch.close() }
+    }
+
+    // MARK: Пауза при закрытии крышки (сон Mac)
+
+    func setupSleepWatch() {
+        let wc = NSWorkspace.shared.notificationCenter
+        wc.addObserver(self, selector: #selector(macWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        wc.addObserver(self, selector: #selector(macDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc func macWillSleep() {
+        guard defaults.bool(forKey: "pauseOnSleep") else { return }
+        pauseNow()
+    }
+
+    @objc func macDidWake() {
+        guard defaults.bool(forKey: "pauseOnSleep") else { return }
+        // на случай, если плеер сам продолжил после пробуждения
+        for delay in [0.8, 2.5, 5.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.pauseNow() }
+        }
+    }
+
+    func pauseNow() {
+        webView.evaluateJavaScript(bridgeJS + "\n;window.__ymCmd('pause')") { [weak self] _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.poll() }
+        }
+    }
+
+    @objc func togglePauseOnSleep() {
+        defaults.set(!defaults.bool(forKey: "pauseOnSleep"), forKey: "pauseOnSleep")
+    }
 
     func seekTo(_ seconds: Double) {
         webView.evaluateJavaScript(bridgeJS + "\n;window.__ymSeek(\(seconds))") { [weak self] _, _ in
@@ -613,6 +976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     @objc func statusClicked(_ sender: NSStatusBarButton) {
+        notch?.hoverIcon = false
+        notch?.close()
         let e = NSApp.currentEvent
         if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
             popover.performClose(nil)
@@ -667,6 +1032,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         m.addItem(.separator())
 
         let settings = NSMenu()
+        settings.addItem(check("Шторка в вырезе экрана при наведении", #selector(toggleNotch), defaults.bool(forKey: "notch")))
+        settings.addItem(check("Пауза при закрытии крышки", #selector(togglePauseOnSleep), defaults.bool(forKey: "pauseOnSleep")))
         settings.addItem(check("Скрывать рекламу на сайте", #selector(toggleHideAds), defaults.bool(forKey: "hideAds")))
         settings.addItem(check("Название трека в строке меню", #selector(toggleShowTitle), defaults.bool(forKey: "showTitle")))
         settings.addItem(check("Медиаклавиши (F7 F8 F9)", #selector(toggleMediaKeys), defaults.bool(forKey: "mediaKeys")))
@@ -777,7 +1144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         c.pauseCommand.isEnabled = true
         c.pauseCommand.addTarget { [weak self] _ in
-            if self?.model.isPlaying == true { self?.send(.toggle) }
+            self?.send(.pause)
             return .success
         }
         c.nextTrackCommand.isEnabled = true
