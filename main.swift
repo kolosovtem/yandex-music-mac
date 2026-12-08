@@ -689,7 +689,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     let defaults = UserDefaults.standard
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["showTitle": true, "mediaKeys": true, "hotkeys": true, "hideAds": true,
+        defaults.register(defaults: ["showTitle": false, "mediaKeys": true, "hotkeys": true, "hideAds": true,
                                     "notch": true, "pauseOnSleep": true, "titleLength": 32])
         setupMainMenu()
         setupWeb()
